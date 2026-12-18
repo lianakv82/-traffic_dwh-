@@ -1,0 +1,164 @@
+# Инфраструктура хранилища данных о ДТП: PostgreSQL 16 (слои stg, dwh, mart, meta), Apache Airflow 2.10.5 (ETL),
+# Apache Superset 6.1.0 (BI). Секреты — в .env (шаблон .env.example). Запуск: make init && make up
+name: traffic-dwh
+
+x-superset-env: &superset-env
+  SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY}
+  SUPERSET_DB: ${SUPERSET_DB}
+  SUPERSET_DB_USER: ${SUPERSET_DB_USER}
+  SUPERSET_DB_PASSWORD: ${SUPERSET_DB_PASSWORD}
+  SUPERSET_ADMIN_USER: ${SUPERSET_ADMIN_USER}
+  SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD}
+  SUPERSET_CONFIG_PATH: /app/superset_config.py
+  # подключение к хранилищу внутри сети compose и роль только для чтения (для superset/build_dashboards.py)
+  DWH_HOST: dwh-postgres
+  DWH_INTERNAL_PORT: "5432"
+  DWH_DB: ${DWH_DB}
+  BI_READER_USER: ${BI_READER_USER}
+  BI_READER_PASSWORD: ${BI_READER_PASSWORD}
+  SUPERSET_URL: http://localhost:8088
+  SUPERSET_PUBLIC_URL: http://127.0.0.1:${SUPERSET_PORT}   # адрес досок на хосте (для вывода ссылок)
+
+x-airflow-common: &airflow-common
+  build: ./airflow
+  image: traffic-dwh-airflow:2.10.5
+  user: "${AIRFLOW_UID}:0"
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@dwh-postgres:5432/${AIRFLOW_DB}
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY}
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__WEBSERVER__DEFAULT_UI_TIMEZONE: Europe/Moscow
+    PYTHONPATH: /opt/project
+    PROJECT_DIR: /opt/project
+    SOURCE_DIR: /opt/source
+    LANDING_DIR: /opt/project/data/landing
+    EMULATE_SOURCE: ${EMULATE_SOURCE:-1}
+    ML_THREADS: ${ML_THREADS:-}            # потоки обучения модели; пусто — половина ядер, не больше 16
+    DWH_HOST: dwh-postgres
+    DWH_DB_PORT: "5432"
+    DWH_DB: ${DWH_DB}
+    DWH_USER: ${DWH_USER}
+    DWH_PASSWORD: ${DWH_PASSWORD}
+  volumes:
+    - ./dags:/opt/airflow/dags:ro
+    - airflow_logs:/opt/airflow/logs
+    # код ETL и МО — только чтение; data/ (пакеты источника, справочники, кэш календаря) — запись
+    - ./etl:/opt/project/etl:ro
+    - ./ml:/opt/project/ml:ro
+    - ./sql:/opt/project/sql:ro
+    - ./scripts:/opt/project/scripts:ro
+    - ./data:/opt/project/data
+    - ./docs/ml:/opt/project/docs/ml
+    # система-источник: набор tochno.st с CSV по субъектам — только чтение
+    - ${SOURCE_DIR}:/opt/source:ro
+  depends_on:
+    dwh-postgres:
+      condition: service_healthy
+
+services:
+  dwh-postgres:
+    image: postgres:16
+    container_name: traffic_dwh_postgres
+    restart: unless-stopped
+    shm_size: 2g
+    # Параметры под аналитическую нагрузку; память задаётся в .env (для сервера 8 vCPU / 32 ГБ — 8GB и 20GB).
+    command: >
+      postgres -c shared_buffers=${PG_SHARED_BUFFERS:-2GB} -c effective_cache_size=${PG_EFFECTIVE_CACHE:-6GB}
+               -c work_mem=128MB -c maintenance_work_mem=1GB -c max_wal_size=16GB
+               -c max_parallel_workers_per_gather=4 -c random_page_cost=1.1 -c jit=off
+    environment:
+      POSTGRES_DB: ${DWH_DB}
+      POSTGRES_USER: ${DWH_USER}
+      POSTGRES_PASSWORD: ${DWH_PASSWORD}
+    ports:
+      - "127.0.0.1:${DWH_PORT}:5432"        # только локально; снаружи — через SSH-туннель
+    volumes:
+      - dwh_pgdata:/var/lib/postgresql/data
+      - ./sql:/docker-entrypoint-initdb.d:ro  # DDL слоёв выполняется при первом создании БД
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${DWH_USER} -d ${DWH_DB}"]   # по TCP: не временный сервер инициализации
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  superset-init:
+    build: ./superset
+    image: traffic-dwh-superset:6.1.0
+    container_name: traffic_dwh_superset_init
+    environment: *superset-env
+    volumes:
+      - ./superset/superset_config.py:/app/superset_config.py:ro
+      - ./superset/init.sh:/app/init.sh:ro
+    entrypoint: ["bash", "/app/init.sh"]
+    depends_on:
+      dwh-postgres:
+        condition: service_healthy
+    restart: "no"
+
+  superset:
+    image: traffic-dwh-superset:6.1.0
+    container_name: traffic_dwh_superset
+    restart: unless-stopped
+    environment: *superset-env
+    volumes:
+      - ./superset/superset_config.py:/app/superset_config.py:ro
+      - ./superset/build_dashboards.py:/app/build_dashboards.py:ro
+    ports:
+      - "127.0.0.1:${SUPERSET_PORT}:8088"
+    depends_on:
+      superset-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8088/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: traffic_dwh_airflow_init
+    command:
+      - bash
+      - -c
+      - |
+        set -e
+        airflow db migrate
+        airflow users create --role Admin --username "$$AIRFLOW_ADMIN_USER" --password "$$AIRFLOW_ADMIN_PASSWORD" \
+          --firstname Admin --lastname VKR --email admin@localhost || echo "Администратор уже существует"
+    environment:
+      <<: *airflow-env
+      AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER}
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD}
+    restart: "no"
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: traffic_dwh_airflow_webserver
+    command: webserver
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${AIRFLOW_PORT}:8080"
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8080/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: traffic_dwh_airflow_scheduler
+    command: scheduler
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+volumes:
+  dwh_pgdata:
+  airflow_logs:

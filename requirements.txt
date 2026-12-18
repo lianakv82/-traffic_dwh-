@@ -1,0 +1,23 @@
+# Окружение Python на хосте (make venv): тесты, полный анализ МО вне контейнера, сборка схем и документов ВКР.
+# Сервисы хранилища работают в Docker и этот файл не используют: зависимости ETL и МО в контейнере Airflow
+# заданы в airflow/Dockerfile, Superset — в superset/Dockerfile.
+
+# ETL и модель МО
+pandas>=2.2
+numpy>=2.0
+psycopg2-binary>=2.9
+xlrd==2.0.1
+pyarrow>=15
+scikit-learn>=1.5
+lightgbm>=4.3
+scipy>=1.13
+statsmodels>=0.14
+matplotlib>=3.8
+
+# Создание досок Superset с хоста (superset/build_dashboards.py)
+requests>=2.31
+
+
+# Проверки кода
+pytest>=8.0
+ruff>=0.6
